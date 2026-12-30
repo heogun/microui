@@ -1,8 +1,14 @@
+// 아이콘과 글자를 한 장에 배치한 텍스처 아틀라스다.
+// renderer.c에서 직접 포함한다.
+// 아이콘 번호 다음에는 단색 사각형용 영역과 글꼴의 첫 인덱스가 이어진다.
 
 enum { ATLAS_WHITE = MU_ICON_MAX, ATLAS_FONT };
 enum { ATLAS_WIDTH = 128, ATLAS_HEIGHT = 128 };
 
-
+// 한 픽셀에 알파 값 한 바이트를 저장한다.
+// 0은 완전히 투명하고 255는 완전히 불투명하다.
+// 한 행의 길이는 ATLAS_WIDTH다.
+// 아래 소스의 줄바꿈과 이미지의 행 경계는 다를 수 있다.
 static unsigned char atlas_texture[ATLAS_WIDTH * ATLAS_HEIGHT] = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -889,11 +895,14 @@ static unsigned char atlas_texture[ATLAS_WIDTH * ATLAS_HEIGHT] = {
 };
 
 
+// 각 항목은 원본 이미지의 왼쪽 위 x, y와 너비, 높이다. 단위는 픽셀이다.
 static mu_Rect atlas[] = {
   [ MU_ICON_CLOSE ] = { 88, 68, 16, 16 },
   [ MU_ICON_CHECK ] = { 0, 0, 18, 18 },
   [ MU_ICON_EXPANDED ] = { 118, 68, 7, 5 },
   [ MU_ICON_COLLAPSED ] = { 113, 68, 5, 7 },
+  // 불투명한 영역을 단색 도형에 쓴다.
+  // 뒤의 글자는 ATLAS_FONT에 문자 코드를 더해 찾는다.
   [ ATLAS_WHITE ] = { 125, 68, 3, 3 },
   [ ATLAS_FONT+32 ] = { 84, 68, 2, 17 },
   [ ATLAS_FONT+33 ] = { 39, 68, 3, 17 },

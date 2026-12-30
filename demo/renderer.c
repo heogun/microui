@@ -1,3 +1,6 @@
+// 단색 사각형과 글자, 아이콘을 모두 텍스처가 입혀진 사각형으로 그린다.
+// 여러 도형을 모아 한 번에 제출하고 클리핑 영역이 바뀔 때만 중간에 비운다.
+
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include <assert.h>
@@ -6,6 +9,9 @@
 
 #define BUFFER_SIZE 16384
 
+// 사각형 하나는 꼭짓점 네 개다. 점마다 위치 두 값,
+// 텍스처 좌표 두 값, RGBA 네 값을 저장한다.
+// 삼각형 두 개를 그리기 위한 인덱스 여섯 개도 함께 보관한다.
 static GLfloat   tex_buf[BUFFER_SIZE *  8];
 static GLfloat  vert_buf[BUFFER_SIZE *  8];
 static GLubyte color_buf[BUFFER_SIZE * 16];
@@ -18,14 +24,16 @@ static int buf_idx;
 static SDL_Window *window;
 
 
+// SDL 창과 OpenGL 상태를 초기화하고 모든 도형이 공유할 텍스처를 준비한다.
 void r_init(void) {
-  /* init SDL window */
+  // SDL 창에 OpenGL 렌더링 문맥을 연결한다.
   window = SDL_CreateWindow(
     NULL, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
     width, height, SDL_WINDOW_OPENGL);
   SDL_GL_CreateContext(window);
 
-  /* init gl */
+  // 알파 혼합과 사각형 클리핑을 켠다.
+  // 겹치는 순서는 명령 제출 순서로 정하므로 깊이 검사는 끈다.
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glDisable(GL_CULL_FACE);
@@ -36,7 +44,8 @@ void r_init(void) {
   glEnableClientState(GL_TEXTURE_COORD_ARRAY);
   glEnableClientState(GL_COLOR_ARRAY);
 
-  /* init texture */
+  // 아틀라스에는 불투명도만 저장한다.
+  // 실제 색은 각 꼭짓점에서 주고 픽셀은 가장 가까운 값을 읽는다.
   GLuint id;
   glGenTextures(1, &id);
   glBindTexture(GL_TEXTURE_2D, id);
@@ -48,6 +57,7 @@ void r_init(void) {
 }
 
 
+// 모아 둔 사각형들을 한 번의 그리기 호출로 제출한 뒤 버퍼를 처음부터 다시 쓴다.
 static void flush(void) {
   if (buf_idx == 0) { return; }
 
@@ -55,6 +65,7 @@ static void flush(void) {
   glMatrixMode(GL_PROJECTION);
   glPushMatrix();
   glLoadIdentity();
+  // 화면 왼쪽 위가 원점이고 아래로 갈수록 y가 커지도록 직교 투영을 설정한다.
   glOrtho(0.0f, width, height, 0.0f, -1.0f, +1.0f);
   glMatrixMode(GL_MODELVIEW);
   glPushMatrix();
@@ -65,6 +76,7 @@ static void flush(void) {
   glColorPointer(4, GL_UNSIGNED_BYTE, 0, color_buf);
   glDrawElements(GL_TRIANGLES, buf_idx * 6, GL_UNSIGNED_INT, index_buf);
 
+  // 그리기 전의 행렬을 복원해 다음 작업에 이번 좌표 변환이 남지 않게 한다.
   glMatrixMode(GL_MODELVIEW);
   glPopMatrix();
   glMatrixMode(GL_PROJECTION);
@@ -74,16 +86,19 @@ static void flush(void) {
 }
 
 
+// 아틀라스에서 src 영역을 잘라 화면의 dst 영역에 표시할 사각형을 하나 추가한다.
 static void push_quad(mu_Rect dst, mu_Rect src, mu_Color color) {
   if (buf_idx == BUFFER_SIZE) { flush(); }
 
+  // buf_idx는 사각형 수다.
+  // 각 배열이 한 도형에 쓰는 원소 수에 따라 시작 위치가 다르다.
   int texvert_idx = buf_idx *  8;
   int   color_idx = buf_idx * 16;
   int element_idx = buf_idx *  4;
   int   index_idx = buf_idx *  6;
   buf_idx++;
 
-  /* update texture buffer */
+  // 아틀라스 안의 픽셀 좌표를 텍스처의 0~1 범위로 바꾼다.
   float x = src.x / (float) ATLAS_WIDTH;
   float y = src.y / (float) ATLAS_HEIGHT;
   float w = src.w / (float) ATLAS_WIDTH;
@@ -97,7 +112,8 @@ static void push_quad(mu_Rect dst, mu_Rect src, mu_Color color) {
   tex_buf[texvert_idx + 6] = x + w;
   tex_buf[texvert_idx + 7] = y + h;
 
-  /* update vertex buffer */
+  // 화면 좌표도 텍스처와 같은 순서로 왼쪽 위, 오른쪽 위,
+  // 왼쪽 아래, 오른쪽 아래를 기록한다.
   vert_buf[texvert_idx + 0] = dst.x;
   vert_buf[texvert_idx + 1] = dst.y;
   vert_buf[texvert_idx + 2] = dst.x + dst.w;
@@ -107,13 +123,13 @@ static void push_quad(mu_Rect dst, mu_Rect src, mu_Color color) {
   vert_buf[texvert_idx + 6] = dst.x + dst.w;
   vert_buf[texvert_idx + 7] = dst.y + dst.h;
 
-  /* update color buffer */
+  // 네 꼭짓점에 같은 RGBA 값을 넣어 사각형 전체에 균일한 색을 입힌다.
   memcpy(color_buf + color_idx +  0, &color, 4);
   memcpy(color_buf + color_idx +  4, &color, 4);
   memcpy(color_buf + color_idx +  8, &color, 4);
   memcpy(color_buf + color_idx + 12, &color, 4);
 
-  /* update index buffer */
+  // 1번과 2번 꼭짓점을 두 삼각형이 공유한다. 꼭짓점 데이터는 네 개면 충분하다.
   index_buf[index_idx + 0] = element_idx + 0;
   index_buf[index_idx + 1] = element_idx + 1;
   index_buf[index_idx + 2] = element_idx + 2;
@@ -123,14 +139,18 @@ static void push_quad(mu_Rect dst, mu_Rect src, mu_Color color) {
 }
 
 
+// 불투명한 흰색 영역을 늘려 칠하면 전달한 색의 단색 사각형이 된다.
 void r_draw_rect(mu_Rect rect, mu_Color color) {
   push_quad(rect, atlas[ATLAS_WHITE], color);
 }
 
 
+// 글자마다 아틀라스의 사각형을 붙이고 그 폭만큼 오른쪽으로 진행한다.
 void r_draw_text(const char *text, mu_Vec2 pos, mu_Color color) {
   mu_Rect dst = { pos.x, pos.y, 0, 0 };
   for (const char *p = text; *p; p++) {
+    // UTF-8 연속 바이트는 건너뛴다.
+    // 이 데모는 ASCII 밖의 글자를 127번 그림으로 대체한다.
     if ((*p & 0xc0) == 0x80) { continue; }
     int chr = mu_min((unsigned char) *p, 127);
     mu_Rect src = atlas[ATLAS_FONT + chr];
@@ -142,6 +162,7 @@ void r_draw_text(const char *text, mu_Vec2 pos, mu_Color color) {
 }
 
 
+// 아이콘은 원래 크기를 유지하고 남는 폭과 높이를 반씩 나누어 가운데 둔다.
 void r_draw_icon(int id, mu_Rect rect, mu_Color color) {
   mu_Rect src = atlas[id];
   int x = rect.x + (rect.w - src.w) / 2;
@@ -150,6 +171,7 @@ void r_draw_icon(int id, mu_Rect rect, mu_Color color) {
 }
 
 
+// 실제 그릴 때와 같은 글자 선택 규칙으로 폭을 합산해야 배치와 화면이 일치한다.
 int r_get_text_width(const char *text, int len) {
   int res = 0;
   for (const char *p = text; *p && len--; p++) {
@@ -161,17 +183,21 @@ int r_get_text_width(const char *text, int len) {
 }
 
 
+// 데모에서 사용하는 한 줄의 고정 높이를 픽셀 단위로 반환한다.
 int r_get_text_height(void) {
   return 18;
 }
 
 
+// 앞선 도형은 기존 영역에서 먼저 그린다. glScissor는 왼쪽 아래가 원점이므로
+// 사각형의 아래쪽 좌표를 창 높이에서 빼 y를 변환한다.
 void r_set_clip_rect(mu_Rect rect) {
   flush();
   glScissor(rect.x, height - (rect.y + rect.h), rect.w, rect.h);
 }
 
 
+// 남은 명령을 처리하고 0~255의 색상 성분을 0~1로 변환해 화면을 지운다.
 void r_clear(mu_Color clr) {
   flush();
   glClearColor(clr.r / 255., clr.g / 255., clr.b / 255., clr.a / 255.);
@@ -179,6 +205,7 @@ void r_clear(mu_Color clr) {
 }
 
 
+// 마지막 도형까지 그린 뒤 앞뒤 버퍼를 교환해 완성한 프레임을 보여 준다.
 void r_present(void) {
   flush();
   SDL_GL_SwapWindow(window);
