@@ -1,0 +1,8 @@
+# demo/build.sh가 생성한 실행 파일
+/demo/a.out
+/demo/a.out.exe
+/demo/test-utf8
+/demo/test-utf8.exe
+/demo/test-ime
+/demo/test-ime.exe
+/microui.o

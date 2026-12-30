@@ -163,6 +163,7 @@ void mu_init(mu_Context *ctx) {
 void mu_begin(mu_Context *ctx) {
   expect(ctx->text_width && ctx->text_height);
   ctx->command_list.idx = 0;
+  ctx->text_focus = 0;
   ctx->root_list.idx = 0;
   ctx->scroll_target = NULL;
   // 모든 창을 검사한 뒤에야 마우스 아래의 가장 앞선 창이
@@ -200,6 +201,10 @@ void mu_end(mu_Context *ctx) {
   // 포커스를 가진 위젯이 이번 프레임에 사라졌다면
   // 키보드 입력도 더 이상 받지 않는다.
   if (!ctx->updated_focus) { ctx->focus = 0; }
+  if (!ctx->text_focus || ctx->focus != ctx->text_focus) {
+    ctx->text_focus = 0;
+    ctx->preedit[0] = '\0';
+  }
   ctx->updated_focus = 0;
 
   // 누른 위치에 겹친 창들 중 가장 앞선 창을 전체 창의 맨 앞으로 올린다.
@@ -214,6 +219,7 @@ void mu_end(mu_Context *ctx) {
   // 누르고 있는 키와 버튼의 상태는 유지한다.
   ctx->key_pressed = 0;
   ctx->input_text[0] = '\0';
+  ctx->backspaces = 0;
   ctx->mouse_pressed = 0;
   ctx->scroll_delta = mu_vec2(0, 0);
   ctx->last_mouse_pos = ctx->mouse_pos;
@@ -229,10 +235,10 @@ void mu_end(mu_Context *ctx) {
     // 끝에서 다음 창의 본문으로 넘어간다. 각 창의 시작 점프는 건너뛴다.
     if (i == 0) {
       mu_Command *cmd = (mu_Command*) ctx->command_list.items;
-      cmd->jump.dst = (char*) cnt->head + sizeof(mu_JumpCommand);
+      cmd->jump.dst = (char*) cnt->head + cnt->head->base.size;
     } else {
       mu_Container *prev = ctx->root_list.items[i - 1];
-      prev->tail->jump.dst = (char*) cnt->head + sizeof(mu_JumpCommand);
+      prev->tail->jump.dst = (char*) cnt->head + cnt->head->base.size;
     }
     // 마지막 창을 그린 뒤에는 명령 목록의 끝으로 이동해 순회를 마친다.
     if (i == n - 1) {
@@ -245,6 +251,7 @@ void mu_end(mu_Context *ctx) {
 // 포커스를 지정하고 이 프레임에서 갱신했음을 표시한다.
 // ID가 0이면 포커스를 해제한다.
 void mu_set_focus(mu_Context *ctx, mu_Id id) {
+  if (ctx->focus != id) { ctx->preedit[0] = '\0'; }
   ctx->focus = id;
   ctx->updated_focus = 1;
 }
@@ -463,8 +470,81 @@ void mu_input_scroll(mu_Context *ctx, int x, int y) {
 }
 
 
+// 널 문자로 끝나는 문자열의 첫 UTF-8 코드 포인트 길이다.
+// 잘린 입력, 과잉 인코딩, 서로게이트 및 유니코드 범위 밖의 값은 거른다.
+static int utf8_size(const char *text) {
+  const unsigned char *s = (const unsigned char*) text;
+  int i, n;
+  if (s[0] < 0x80) { return s[0] ? 1 : 0; }
+  if (s[0] < 0xc2 || s[0] > 0xf4) { return 0; }
+  n = s[0] < 0xe0 ? 2 : s[0] < 0xf0 ? 3 : 4;
+  for (i = 1; i < n; i++) {
+    if ((s[i] & 0xc0) != 0x80) { return 0; }
+  }
+  if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] >= 0xa0) ||
+      (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] >= 0x90)) {
+    return 0;
+  }
+  return n;
+}
+
+// 마지막 널 문자까지 들어가는 완전한 글자만 이어 붙인다.
+static int append_utf8(char *buf, int capacity, const char *text) {
+  int len = strlen(buf), added = 0;
+  while (*text) {
+    int n = utf8_size(text);
+    if (!n) { text++; continue; }
+    if (n >= capacity - len - added) { break; }
+    memcpy(buf + len + added, text, n);
+    added += n;
+    text += n;
+  }
+  if (added) { buf[len + added] = '\0'; }
+  return added;
+}
+
+// 마지막 코드 포인트의 첫 바이트를 찾는다.
+static int previous_utf8(const char *buf, int end) {
+  if (!end) { return 0; }
+  do { end--; } while (end && (buf[end] & 0xc0) == 0x80);
+  return end;
+}
+
+// 현대 한글 자모(U+1100~U+11FF)는 모두 3바이트다.
+// 자모로 분해된 문자열도 음절 하나씩 지우기 위해 끝부분을 확인한다.
+static int jamo_at(const char *buf, int start, int end) {
+  const unsigned char *s = (const unsigned char*) buf + start;
+  if (end - start != 3 || s[0] != 0xe1 || (s[1] & 0xfc) != 0x84) { return 0; }
+  return 0x1100 + ((s[1] & 3) << 6) + (s[2] & 0x3f);
+}
+
+static void pop_utf8(char *buf) {
+  int len = strlen(buf);
+  int start = previous_utf8(buf, len);
+  int last = jamo_at(buf, start, len);
+  int vowel = start;
+  if (last >= 0x11a8 && last <= 0x11c2) {
+    vowel = previous_utf8(buf, start);
+    last = jamo_at(buf, vowel, start);
+  }
+  if (last >= 0x1161 && last <= 0x1175) {
+    int lead = previous_utf8(buf, vowel);
+    int first = jamo_at(buf, lead, vowel);
+    if (first >= 0x1100 && first <= 0x1112) { start = lead; }
+  }
+  buf[start] = '\0';
+}
+
 // key_down은 누르고 있는 동안, key_pressed는 입력이 들어온 프레임에만 유지된다.
 void mu_input_keydown(mu_Context *ctx, int key) {
+  // 조합 중의 삭제와 확정은 입력기가 처리한다. 기존 본문을 동시에 지우거나
+  // Enter 한 번으로 조합 확정과 폼 제출이 모두 일어나지 않게 한다.
+  if (ctx->preedit[0]) { key &= ~(MU_KEY_BACKSPACE | MU_KEY_RETURN); }
+  if (key & MU_KEY_BACKSPACE) {
+    // 같은 프레임에서 먼저 받은 글자를 지운 뒤 남은 삭제 횟수만 본문에 적용한다.
+    if (ctx->input_text[0]) { pop_utf8(ctx->input_text); }
+    else { ctx->backspaces++; }
+  }
   ctx->key_pressed |= key;
   ctx->key_down |= key;
 }
@@ -476,13 +556,15 @@ void mu_input_keyup(mu_Context *ctx, int key) {
 }
 
 
-// 키 코드와 별개로 입력된 문자열을 이어 붙인다.
-// 끝의 널 문자까지 버퍼에 들어가야 한다.
+// 입력기가 확정한 문자열만 본문에 보낸다.
 void mu_input_text(mu_Context *ctx, const char *text) {
-  int len = strlen(ctx->input_text);
-  int size = strlen(text) + 1;
-  expect(len + size <= (int) sizeof(ctx->input_text));
-  memcpy(ctx->input_text + len, text, size);
+  ctx->preedit[0] = '\0';
+  append_utf8(ctx->input_text, sizeof(ctx->input_text), text);
+}
+
+void mu_input_preedit(mu_Context *ctx, const char *text) {
+  ctx->preedit[0] = '\0';
+  append_utf8(ctx->preedit, sizeof(ctx->preedit), text);
 }
 
 
@@ -492,6 +574,10 @@ void mu_input_text(mu_Context *ctx, const char *text) {
 // 목록 끝에 size바이트를 예약하고 모든 명령에 공통인 종류와 크기를 먼저 쓴다.
 mu_Command* mu_push_command(mu_Context *ctx, int type, int size) {
   mu_Command *cmd = (mu_Command*) (ctx->command_list.items + ctx->command_list.idx);
+  // 길이가 제각각인 UTF-8 문자열 뒤의 명령도 포인터 경계에 맞춘다.
+  int align = sizeof(void*);
+  expect(size > 0 && size <= MU_COMMANDLIST_SIZE);
+  size = (size + align - 1) / align * align;
   expect(ctx->command_list.idx + size < MU_COMMANDLIST_SIZE);
   cmd->base.type = type;
   cmd->base.size = size;
@@ -808,20 +894,34 @@ void mu_text(mu_Context *ctx, const char *text) {
   mu_layout_row(ctx, 1, &width, ctx->text_height(font));
   do {
     mu_Rect r = mu_layout_next(ctx);
-    int w = 0;
+    int w = 0, split = 0;
     start = end = p;
     do {
       const char* word = p;
       while (*p && *p != ' ' && *p != '\n') { p++; }
       w += ctx->text_width(font, word, p - word);
-      // 첫 단어가 칸보다 길 때는 그대로 받아들여 다음 줄에서도
-      // 같은 단어만 검사하는 일을 막는다.
       if (w > r.w && end != start) { break; }
+      // 띄어쓰기 없는 긴 한글도 글자 사이에서 줄을 바꾼다.
+      // 한 글자보다 좁은 칸에서도 적어도 한 글자는 소비한다.
+      if (w > r.w && word < p) {
+        const char *q = word;
+        int used = 0;
+        while (q < p) {
+          int n = utf8_size(q);
+          int advance;
+          if (!n) { n = 1; }
+          advance = ctx->text_width(font, q, n);
+          if (q > word && used + advance > r.w) { break; }
+          used += advance;
+          q += n;
+        }
+        if (q < p) { end = q; split = 1; break; }
+      }
       w += ctx->text_width(font, p, 1);
       end = p++;
     } while (*end && *end != '\n');
     mu_draw_text(ctx, font, start, end - start, mu_vec2(r.x, r.y), color);
-    p = end + 1;
+    p = split ? end : end + 1;
   } while (*end);
   mu_layout_end_column(ctx);
 }
@@ -885,21 +985,14 @@ int mu_textbox_raw(mu_Context *ctx, char *buf, int bufsz, mu_Id id, mu_Rect r,
   mu_update_control(ctx, id, r, opt | MU_OPT_HOLDFOCUS);
 
   if (ctx->focus == id) {
-    // 끝의 널 문자 한 자리를 남기고 이번 프레임에 받은
-    // 텍스트를 바이트 단위로 덧붙인다.
-    int len = strlen(buf);
-    int n = mu_min(bufsz - len - 1, (int) strlen(ctx->input_text));
-    if (n > 0) {
-      memcpy(buf + len, ctx->input_text, n);
-      len += n;
-      buf[len] = '\0';
+    int i;
+    // 제출 후 호출자가 같은 상자에 바로 포커스를 돌려주면 입력기를 유지한다.
+    ctx->text_focus = id;
+    for (i = 0; i < ctx->backspaces && buf[0]; i++) {
+      pop_utf8(buf);
       res |= MU_RES_CHANGE;
     }
-    // 백스페이스 한 번에 마지막 UTF-8 코드 포인트 하나를 지운다.
-    if (ctx->key_pressed & MU_KEY_BACKSPACE && len > 0) {
-      // 상위 두 비트가 10인 연속 바이트를 뒤로 건너뛰어 첫 바이트를 찾는다.
-      while ((buf[--len] & 0xc0) == 0x80 && len > 0);
-      buf[len] = '\0';
+    if (append_utf8(buf, bufsz, ctx->input_text)) {
       res |= MU_RES_CHANGE;
     }
     // Enter를 누르면 편집을 마치고 포커스를 해제한 뒤 제출을 알린다.
@@ -916,15 +1009,22 @@ int mu_textbox_raw(mu_Context *ctx, char *buf, int bufsz, mu_Id id, mu_Rect r,
     mu_Color color = ctx->style->colors[MU_COLOR_TEXT];
     mu_Font font = ctx->style->font;
     int textw = ctx->text_width(font, buf, -1);
+    int editw = ctx->text_width(font, ctx->preedit, -1);
     int texth = ctx->text_height(font);
     // 글자가 칸보다 길어지면 시작점을 왼쪽으로 밀어 끝의
     // 커서 한 픽셀이 계속 보이게 한다.
-    int ofx = r.w - ctx->style->padding - textw - 1;
+    int ofx = r.w - ctx->style->padding - textw - editw - 1;
     int textx = r.x + mu_min(ofx, ctx->style->padding);
     int texty = r.y + (r.h - texth) / 2;
     mu_push_clip_rect(ctx, r);
     mu_draw_text(ctx, font, buf, -1, mu_vec2(textx, texty), color);
-    mu_draw_rect(ctx, mu_rect(textx + textw, texty, 1, texth), color);
+    // 조합 중인 음절은 본문과 분리해 밑줄로 표시한다.
+    if (ctx->preedit[0]) {
+      mu_draw_text(ctx, font, ctx->preedit, -1, mu_vec2(textx + textw, texty), color);
+      mu_draw_rect(ctx, mu_rect(textx + textw, texty + texth - 1, editw, 1), color);
+    }
+    ctx->text_cursor = mu_rect(textx + textw + editw, texty, 1, texth);
+    mu_draw_rect(ctx, ctx->text_cursor, color);
     mu_pop_clip_rect(ctx);
   } else {
     mu_draw_control_text(ctx, buf, r, MU_COLOR_TEXT, opt);

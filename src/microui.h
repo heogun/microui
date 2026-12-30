@@ -12,6 +12,8 @@
 #ifndef MICROUI_H
 #define MICROUI_H
 
+#include <stddef.h>
+
 #define MU_VERSION "2.02"
 
 // 명령 목록은 바이트 단위, 나머지 목록과 스택 및 풀은 항목 수 단위다.
@@ -236,7 +238,9 @@ struct mu_Context {
   mu_Id number_edit;
   // 지금 만드는 프레임의 명령, 최상위 창 목록,
   // 중첩된 영역의 상태를 저장하는 스택
-  mu_stack(char, MU_COMMANDLIST_SIZE) command_list;
+  // 명령에는 포인터가 들어간다. 64비트에서도 첫 명령이 워드 경계에서
+  // 시작하도록 앞의 바이트 인덱스에 size_t를 쓴다.
+  struct { size_t idx; char items[MU_COMMANDLIST_SIZE]; } command_list;
   mu_stack(mu_Container*, MU_ROOTLIST_SIZE) root_list;
   mu_stack(mu_Container*, MU_CONTAINERSTACK_SIZE) container_stack;
   mu_stack(mu_Rect, MU_CLIPSTACK_SIZE) clip_stack;
@@ -257,7 +261,13 @@ struct mu_Context {
   int mouse_pressed;
   int key_down;
   int key_pressed;
-  char input_text[32];
+  // 확정된 입력은 한 프레임 동안만 모은다. 입력기(IME)의 조합 문자열은
+  // 다음 조합 이벤트가 올 때까지 유지하며 편집 버퍼에는 넣지 않는다.
+  char input_text[512];
+  char preedit[128];
+  int backspaces;
+  mu_Id text_focus;
+  mu_Rect text_cursor;  // 입력기 후보 창을 배치할 화면 좌표
 };
 
 
@@ -299,7 +309,10 @@ void mu_input_mouseup(mu_Context *ctx, int x, int y, int btn);
 void mu_input_scroll(mu_Context *ctx, int x, int y);
 void mu_input_keydown(mu_Context *ctx, int key);
 void mu_input_keyup(mu_Context *ctx, int key);
+// 확정된 UTF-8 텍스트를 추가하거나 조합 중인 문자열을 교체한다.
+// 조합을 취소할 때는 mu_input_preedit에 빈 문자열을 전달한다.
 void mu_input_text(mu_Context *ctx, const char *text);
+void mu_input_preedit(mu_Context *ctx, const char *text);
 
 // 위젯은 그리기 명령을 기록한다.
 // mu_end 뒤에 NULL로 시작해 mu_next_command로 순회한다.
